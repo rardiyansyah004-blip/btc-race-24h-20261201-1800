@@ -1,6 +1,13 @@
 // Pure causal scalper for the 24h BTC race btc-race-24h-20261201-1800
 // (bars-replay/v1, CBBTC/USDC, $1,000 paper, long only).
 //
+// v2 (two-way sensitivity, Riyan 2 Dec 19:20 WIB): the live 4h v4 bot sat
+// at 0 trades because its dip-buy never fires on a steadily rising tape,
+// so v2 adds a momentum entry — a 1-bar rise of >= 8 bps while the 60-bar
+// return is >= 0 buys a 'mom' tranche (TP +70 bps, same as a dip). The
+// sell side stays at v1: every sell-side sensitivity knob tested lost
+// (smaller TP 50/60, tighter trailing 30/40 and 40/50, shorter hold 60/90
+// — worst -$18.06), so exits keep TP 70/120, trailing 60/60, hold 120.
 // One rule, on every window: the bot never looks at anything but bars
 // that have already closed. The dev window is only a gate (net PnL > $0
 // to race); the money is won on the unseen race window, so the same
@@ -11,20 +18,23 @@
 //   * dip buys: $100 tranches on a 10 bps dip below the 10-bar SMA, only
 //     while the 60-bar range is >= 40 bps and the 60-bar return is above
 //     -50 bps;
+//   * momentum buys: $100 on a 1-bar rise of >= 8 bps while the 60-bar
+//     range is >= 40 bps and the 60-bar return is >= 0 bps (buys a
+//     rising tape that never dips — the 4h v4 failure mode);
 //   * breakout rides: $100 on a fresh 60-bar high while the 60-bar return
 //     is >= +50 bps;
-//   * exits per tranche: dip +70 bps, ride +120 bps, fallback +80 bps;
-//     whole-position stop -50 bps below average cost (-80 bps all-ride,
-//     -40 bps all-fallback); trailing stop 60 bps below the peak once the
-//     peak is +60 bps (+100 bps for a ride) above cost; oldest tranche
-//     times out after 120 bars; 3-bar pause after a full exit; at least
-//     1 bar between buys; at most 10 tranches;
+//   * exits per tranche: dip +70 bps, mom +70 bps, ride +120 bps,
+//     fallback +80 bps; whole-position stop -50 bps below average cost
+//     (-80 bps all-ride, -40 bps all-fallback); trailing stop 60 bps
+//     below the peak once the peak is +60 bps (+100 bps for a ride)
+//     above cost; oldest tranche times out after 120 bars; 3-bar pause
+//     after a full exit; at least 1 bar between buys; at most 10 tranches;
 //   * flat-window fallback: if no order has filled by bar 720, buy one
 //     $100 tranche at market so the >= 1 trade guardrail is still met.
-// Grade-local (kit, dev window) of this tuning: net +$15.24, 142 trades,
-// max drawdown 1.07%, win rate 0.50; the untuned rule scored +$9.61 on
-// the same window (70 trades; Python sim +$10.26, 69 trades), and the
-// sibling window (untuned) +$13.75, 34 trades.
+// Grade-local (kit, dev window) of v1: net +$15.24, 142 trades,
+// max drawdown 1.07%, win rate 0.50. Python sim of v2 (momentum 8 bps,
+// TP 70): net +$16.59, 145 trades, max drawdown 0.94%, worst 240-bar
+// block -$11.10 (v1 worst -$12.65); 2x-fee net +$4.71 (v1 +$6.55).
 // All arithmetic is integer (bigint); no clock, no randomness, no
 // environment, no network: two runs on the same bars give byte-identical
 // replies.
@@ -52,8 +62,11 @@ const RANGE_LEN = 60;
 const RANGE_MIN_BPS = 40n;
 const TREND_MIN_BPS = -50n;
 const RIDE_RET_BPS = 50n;
+const MOM_BPS = 8n; // 1-bar momentum buy: close >= prev close + 8 bps
+const MOM_RET_MIN_BPS = 0n; // ...while the 60-bar return is >= 0 bps
 const MIN_HISTORY_BARS = 20;
 const TP_DIP_BPS = 70n;
+const TP_MOM_BPS = 70n;
 const TP_RIDE_BPS = 120n;
 const TP_FALLBACK_BPS = 80n;
 const SL_BPS = 50n;
@@ -68,7 +81,7 @@ const COOL_BARS = 3;
 const FALLBACK_BAR = 720;
 const MIN_NOTIONAL = 100_000_000n; // a partial sell must be worth $100
 
-type TrancheKind = 'dip' | 'ride' | 'fallback';
+type TrancheKind = 'dip' | 'ride' | 'fallback' | 'mom';
 
 interface Tranche {
   entry: bigint; // fill price (price_scale units)
@@ -126,6 +139,14 @@ function returnBps(length: number): bigint {
   return ((now - old) * BPS) / old;
 }
 
+// 1-bar return (this close vs the previous close), in bps.
+function return1Bps(): bigint {
+  if (closes.length < 2) return 0n;
+  const prev = closes[closes.length - 2]!;
+  const now = closes[closes.length - 1]!;
+  return ((now - prev) * BPS) / prev;
+}
+
 // (max - min) / min of the last RANGE_LEN closes, in bps, or null if too few.
 function rangeBps(): bigint | null {
   if (closes.length < MIN_HISTORY_BARS) return null;
@@ -151,7 +172,10 @@ function highOf(length: number): bigint {
 }
 
 function tpBps(kind: TrancheKind): bigint {
-  return kind === 'dip' ? TP_DIP_BPS : kind === 'ride' ? TP_RIDE_BPS : TP_FALLBACK_BPS;
+  if (kind === 'dip') return TP_DIP_BPS;
+  if (kind === 'ride') return TP_RIDE_BPS;
+  if (kind === 'mom') return TP_MOM_BPS;
+  return TP_FALLBACK_BPS;
 }
 
 function buyOrder(state: BarsState, kind: TrancheKind) {
@@ -273,6 +297,12 @@ function onBatch(state: BarsState, batch: Batch) {
     // Breakout ride: fresh 60-bar high in an uptrend.
     if (volatileNow && ret60 >= RIDE_RET_BPS && close >= highOf(RANGE_LEN)) {
       return buyOrder(state, 'ride');
+    }
+    // Momentum buy: a sharp 1-bar rise while the 60-bar return is flat
+    // or better — buys a rising tape that never dips (v2, the 4h v4
+    // failure mode: dip-only entries sat at 0 trades on a rising tape).
+    if (volatileNow && return1Bps() >= MOM_BPS && ret60 >= MOM_RET_MIN_BPS) {
+      return buyOrder(state, 'mom');
     }
     // Flat-window fallback: no filled trade by half the window — buy one
     // tranche at market so the race's >= 1 trade guardrail is still met.
